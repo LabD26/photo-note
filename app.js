@@ -57,7 +57,7 @@ const blobOf = (f) => f.blob || new Blob([f.data], { type: f.type });
 const allRecs = async () => {
   let stored = [];
   try { stored = await tx('readonly', (s) => s.getAll()); } catch (e) { if (!memRecs.size) throw e; }
-  return stored.concat([...memRecs.values()]);
+  return stored.filter((r) => r.client_id !== '__probe').concat([...memRecs.values()]);
 };
 
 // ───────── 畫面：選照片 ─────────
@@ -384,4 +384,13 @@ setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLi
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 if (!cfg.ok) toggleSettings(true);
-render().catch((e) => showStatus('⚠️ ' + e.message)).then(() => syncAll());
+/** 開啟時試存一個小檔案：存不進去多半是「私密瀏覽」，先提醒 */
+async function probeStorage() {
+  try {
+    await tx('readwrite', (s) => s.put({ client_id: '__probe', probe: new Blob(['x']) }));
+    await tx('readwrite', (s) => s.delete('__probe'));
+  } catch (e) {
+    showStatus('⚠️ 這個畫面不能暫存資料（可能是 Safari「私密瀏覽」）。斷網時存的資料會不見，請改用一般分頁或主畫面圖示開啟。');
+  }
+}
+render().catch((e) => showStatus('⚠️ ' + e.message)).then(probeStorage).then(() => syncAll());

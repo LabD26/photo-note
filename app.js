@@ -1,9 +1,11 @@
 /* 拍照記錄 — 先存手機（IndexedDB），有網路再分段上傳到 Apps Script → Drive / Sheet */
 'use strict';
 
-const CHUNK = 4 * 1024 * 1024;          // 每段 4 MB（Drive 要求 256 KB 的倍數）
+const CHUNK = 8 * 1024 * 1024;          // 經 Apps Script 轉送時每段 8 MB（Drive 要求 256 KB 的倍數）
+const DIRECT_CHUNK = 16 * 1024 * 1024;  // 直接傳 Drive 時每段 16 MB
 const MAX_TRIES = 5;                     // 伺服器回錯誤超過這個次數 → 標成「需處理」
 const BIG_FILE = 500 * 1024 * 1024;      // 超過就提醒
+const INLINE_MAX = 15 * 1024 * 1024;     // 全部檔案加起來不超過這個大小 → 和文字一次送出
 const $ = (id) => document.getElementById(id);
 
 // ───────── 設定（只存在這支手機） ─────────
@@ -190,7 +192,11 @@ async function saveInner() {
 }
 
 // ───────── 上傳 ─────────
-let syncing = false, syncAgain = false;
+let syncing = false, syncAgain = false, retryTimer = null;
+function retryLater() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => syncAll(), 15000);
+}
 
 async function api(body, timeoutMs = 90000) {
   const ctl = new AbortController();
@@ -223,51 +229,137 @@ function blobToB64(blob) {
 }
 
 class ServerError extends Error {
-  constructor(res) { super(res.message || '伺服器錯誤'); this.retry = !!res.retry; }
+  constructor(res) { super(res.message || '伺服器錯誤'); this.server = true; this.retry = !!res.retry; }
 }
 
-async function uploadFile(rec, f, idx, total) {
-  const label = () => `上傳第 ${idx + 1}/${total} 個檔案 ${Math.floor(100 * (f.next || 0) / f.size)}%`;
+// 上傳進度（續傳網址、已傳到哪、Drive 檔案）只記在 localStorage，不反覆改寫含照片的暫存記錄
+const progKey = (rec, i) => 'prog:' + rec.client_id + ':' + i;
+function loadProg(rec) {
+  rec.files.forEach((f, i) => Object.assign(f, JSON.parse(localStorage.getItem(progKey(rec, i)) || '{}')));
+}
+function saveProg(rec, i) {
+  const f = rec.files[i];
+  localStorage.setItem(progKey(rec, i), JSON.stringify({ session: f.session || null, next: f.next || 0, fileId: f.fileId || null, url: f.url || null }));
+}
+function clearProg(rec) { rec.files.forEach((_, i) => localStorage.removeItem(progKey(rec, i))); }
+
+// 直傳：手機直接把檔案 PUT 到 Drive 的續傳網址（最快）。iPhone 若擋下，就自動改經 Apps Script 轉送
+const directMode = () => localStorage.getItem('directMode') !== 'no';
+const driveUrl = (id) => `https://drive.google.com/file/d/${id}/view?usp=drivesdk`;
+
+async function putDirect(f, start, part) {
+  const end = start + part.size - 1;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 180000);
+  try {
+    const res = await fetch(f.session, { method: 'PUT', body: part, signal: ctl.signal, headers: { 'Content-Range': `bytes ${start}-${end}/${f.size}` } });
+    if (res.status === 200 || res.status === 201) {
+      const j = await res.json().catch(() => ({}));
+      return { ok: true, done: true, file: { id: j.id, url: driveUrl(j.id) } };
+    }
+    if (res.status === 308) {
+      const m = (res.headers.get('Range') || '').match(/-(\d+)$/);
+      return { ok: true, next: m ? Number(m[1]) + 1 : end + 1 };
+    }
+    if (res.status === 404 || res.status === 410) return { ok: false, expired: true };
+    return { ok: false, retry: true, message: 'Drive 回應 ' + res.status };
+  } finally { clearTimeout(t); }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 傳一段；連線問題自動重試 3 次（2、5、10 秒後），還是不行才交給外層（之後再從斷點接著傳） */
+async function sendChunk(f, how) {
+  const waits = [2000, 5000, 10000];
+  for (let k = 0; ; k++) {
+    try {
+      if (how.direct) {
+        const part = blobOf(f).slice(f.next, Math.min(f.next + DIRECT_CHUNK, f.size));
+        try { return await putDirect(f, f.next, part); }
+        catch (e) {
+          if (!navigator.onLine) throw Object.assign(new Error('連不上網路'), { network: true });
+          // 直傳失敗但有網路：試一次經 Apps Script，成功就代表 iPhone 擋直傳 → 之後都改轉送
+          const r = await relayChunk(f);
+          how.direct = false;
+          localStorage.setItem('directMode', 'no');
+          return r;
+        }
+      }
+      return await relayChunk(f);
+    } catch (e) {
+      if (!e.network || k >= waits.length) throw e;
+      showStatus(`連線不穩，${waits[k] / 1000} 秒後自動重試…`);
+      await sleep(waits[k]);
+      // 重試前問 Drive 收到哪裡，從那裡接著傳
+      try {
+        const st = await api({ action: 'upload_status', session: f.session, size: f.size });
+        if (st.ok && st.done) return st;
+        if (st.ok) f.next = st.next;
+      } catch (_) {}
+    }
+  }
+}
+
+async function relayChunk(f) {
+  const part = blobOf(f).slice(f.next, Math.min(f.next + CHUNK, f.size));
+  const data = await blobToB64(part);
+  return api({ action: 'upload_chunk', session: f.session, start: f.next, size: f.size, data }, 180000);
+}
+
+async function uploadFile(rec, i) {
+  const f = rec.files[i], total = rec.files.length;
+  const how = { direct: directMode() };
+  const label = () => `上傳第 ${i + 1}/${total} 個檔案 ${Math.floor(100 * (f.next || 0) / f.size)}%` +
+    `（${(f.size / 1048576).toFixed(1)} MB，${how.direct ? '直傳 Drive' : '經 Apps Script'}）`;
   for (let round = 0; round < 2; round++) {
+    showStatus(label());
     if (!f.session) {
-      const r = await api({ action: 'upload_start', name: f.name, type: f.type, size: f.size, client_id: rec.client_id });
+      const r = await api({ action: 'upload_start', name: f.name, type: f.type, size: f.size, client_id: rec.client_id, origin: location.origin });
       if (!r.ok) throw new ServerError(r);
-      f.session = r.session; f.next = 0;
-      await putRec(rec);
+      f.session = r.session; f.next = 0; saveProg(rec, i);
     } else {
       const r = await api({ action: 'upload_status', session: f.session, size: f.size });
-      if (r.expired) { f.session = null; f.next = 0; await putRec(rec); continue; }
+      if (r.expired) { f.session = null; f.next = 0; saveProg(rec, i); continue; }
       if (!r.ok) throw new ServerError(r);
-      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; await putRec(rec); return; }
+      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; saveProg(rec, i); return; }
       f.next = r.next;
     }
     while (f.next < f.size) {
       showStatus(label());
-      const part = blobOf(f).slice(f.next, Math.min(f.next + CHUNK, f.size));
-      const data = await blobToB64(part);
-      const r = await api({ action: 'upload_chunk', session: f.session, start: f.next, size: f.size, data });
-      if (r.expired) { f.session = null; f.next = 0; await putRec(rec); break; }
+      const r = await sendChunk(f, how);
+      if (r.expired) { f.session = null; f.next = 0; saveProg(rec, i); break; }
       if (!r.ok) throw new ServerError(r);
-      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; await putRec(rec); return; }
-      f.next = r.next;
-      await putRec(rec);
+      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; saveProg(rec, i); return; }
+      f.next = r.next; saveProg(rec, i);
     }
   }
   if (!f.fileId) throw new ServerError({ message: '上傳通道一直過期', retry: true });
 }
 
 async function syncOne(rec) {
-  for (let i = 0; i < rec.files.length; i++) {
-    if (!rec.files[i].fileId) await uploadFile(rec, rec.files[i], i, rec.files.length);
+  loadProg(rec);
+  const total = rec.files.reduce((s, f) => s + f.size, 0);
+  const fresh = rec.files.every((f) => !f.session && !f.fileId);
+  let body;
+  if (fresh && total <= INLINE_MAX) {
+    // 小檔：照片和文字一次送出（只要一次連線）
+    showStatus(rec.files.length ? `上傳 ${rec.files.length} 個檔案（${(total / 1048576).toFixed(1)} MB）…` : '寫入記錄中…');
+    const files = [];
+    for (const f of rec.files) files.push({ name: f.name, type: f.type, data: await blobToB64(blobOf(f)) });
+    body = { action: 'web_add', client_id: rec.client_id, text: rec.text, files };
+  } else {
+    for (let i = 0; i < rec.files.length; i++) if (!rec.files[i].fileId) await uploadFile(rec, i);
+    showStatus('寫入記錄中…');
+    body = {
+      action: 'web_add', client_id: rec.client_id, text: rec.text,
+      media: rec.files.map((f) => ({ id: f.fileId, url: f.url, name: f.name, type: f.type }))
+    };
   }
-  showStatus('寫入記錄中…');
-  const r = await api({
-    action: 'web_add', client_id: rec.client_id, text: rec.text,
-    media: rec.files.map((f) => ({ id: f.fileId, url: f.url, name: f.name, type: f.type }))
-  });
+  const r = await api(body, 180000);
   if (!r.ok) throw new ServerError(r);
   addRecent({ at: rec.created_at, text: r.text || rec.text, tags: r.tags || '', n: rec.files.length, msg: r.message || '已記錄 ✓' });
   await delRec(rec.client_id);
+  clearProg(rec);
 }
 
 async function syncAll(force) {
@@ -286,11 +378,13 @@ async function syncAll(force) {
         if (force) rec.state = 'pending';
         await syncOne(rec);
       } catch (e) {
-        if (e.network) { showStatus('⚠️ ' + e.message + '，資料還在手機裡，有網路時會再傳'); break; }
+        if (e.network) { showStatus('⚠️ ' + e.message + '，資料還在手機裡，有網路時會再傳'); retryLater(); break; }
         rec.tries = (rec.tries || 0) + 1;
         rec.error = e.message;
-        if (!e.retry || rec.tries >= MAX_TRIES) rec.state = 'error';
-        await putRec(rec);
+        // 只有伺服器明確說「不要重試」（例如含敏感字）或連續失敗太多次才需要你處理；其他自動重試
+        if ((e.server && !e.retry) || rec.tries >= MAX_TRIES) rec.state = 'error';
+        else retryLater();
+        try { await putRec(rec); } catch (_) {}
       }
       await render();
     }

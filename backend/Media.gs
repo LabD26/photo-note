@@ -2,12 +2,13 @@
  * 語音記錄小幫手 — 拍照＋語音網頁的後端（第一階段）
  *
  * 新增的動作（都走同一個 doPost，同一個 token）：
- *   upload_start  { name, type, size, client_id }        → { ok, session, next: 0 }
+ *   upload_start  { name, type, size, client_id, origin } → { ok, session, next: 0 }
  *   upload_status { session, size }                       → { ok, next } 或 { ok, done, file }
  *   upload_chunk  { session, start, size, data(base64) }  → { ok, next } 或 { ok, done, file }
  *   web_add       { client_id, text, media:[{id,url,name,type}] } → 同 add 的回應
+ *                 小檔可改成 files:[{name,type,data(base64)}]，跟文字一次送來
  *
- * 照片影片：手機把檔案切成 4 MB 一段送來，這裡轉給 Google Drive 的「續傳」通道。
+ * 照片影片：手機先試著直接傳到 Drive 的「續傳」通道；不行就切成 8 MB 一段送來，這裡轉給 Drive。
  * 斷線後用 upload_status 問 Drive 收到哪裡，從斷點接著傳。
  * 存放位置：Drive「語音小幫手媒體/2026-12/」（資料夾名稱可在「設定」分頁用 media_folder 改）
  */
@@ -25,19 +26,25 @@ function handleUploadStart_(req) {
   const name = safeName_(String(req.name || 'file'));
 
   const folder = monthFolder_();
-  const res = UrlFetchApp.fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id',
-    {
-      method: 'post',
-      contentType: 'application/json; charset=UTF-8',
-      headers: {
-        Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
-        'X-Upload-Content-Type': type,
-        'X-Upload-Content-Length': String(size)
-      },
-      payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: type }),
-      muteHttpExceptions: true
-    });
+  const headers = {
+    Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+    'X-Upload-Content-Type': type,
+    'X-Upload-Content-Length': String(size)
+  };
+  // 帶上網頁的網址來源，Drive 才允許手機直接把檔案傳到這個續傳網址（較快）
+  const origin = String(req.origin || '');
+  if (/^https:\/\/[a-z0-9.-]+$/i.test(origin)) headers.Origin = origin;
+  const opts = {
+    method: 'post',
+    contentType: 'application/json; charset=UTF-8',
+    headers: headers,
+    payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: type }),
+    muteHttpExceptions: true
+  };
+  const url = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id';
+  let res;
+  try { res = UrlFetchApp.fetch(url, opts); }
+  catch (e) { delete headers.Origin; res = UrlFetchApp.fetch(url, opts); }   // 不能帶 Origin 就照舊（經 Apps Script 轉送）
   const code = res.getResponseCode();
   const loc = headerOf_(res, 'Location');
   if (code !== 200 || !loc) {
@@ -99,8 +106,9 @@ function uploadResult_(res) {
 function handleWebAdd_(req) {
   const clientId = String(req.client_id || '').trim();
   const media = Array.isArray(req.media) ? req.media : [];
+  const inline = Array.isArray(req.files) ? req.files : [];
   let text = String(req.text || '').trim();
-  if (!text && !media.length) return { ok: false, message: '沒有內容' };
+  if (!text && !media.length && !inline.length) return { ok: false, message: '沒有內容' };
 
   ensureInboxCols_();
 
@@ -108,6 +116,17 @@ function handleWebAdd_(req) {
   if (clientId) {
     const dup = findInboxByClientId_(clientId);
     if (dup) return { ok: true, id: dup.id, duplicate: true, text: dup.text, message: '已記錄 ✓' };
+  }
+
+  // 小檔直接跟著文字一起送來（一次連線就完成）→ 存進 Drive
+  if (inline.length) {
+    const folder = monthFolder_();
+    inline.forEach(function (f) {
+      const type = String(f.type || 'application/octet-stream');
+      const blob = Utilities.newBlob(Utilities.base64Decode(String(f.data || '')), type, safeName_(String(f.name || 'file')));
+      const file = folder.createFile(blob);
+      media.push({ id: file.getId(), url: file.getUrl(), name: file.getName(), type: type });
+    });
   }
 
   if (!text) text = '（照片）';

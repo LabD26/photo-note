@@ -37,15 +37,28 @@ async function tx(mode, fn) {
   return new Promise((resolve, reject) => {
     const t = d.transaction('records', mode);
     const timer = setTimeout(() => { try { t.abort(); } catch (_) {} reject(new Error('手機暫存區太久沒回應')); }, 30000);
-    const req = fn(t.objectStore('records'));
+    let req;
+    try { req = fn(t.objectStore('records')); }
+    catch (e) { clearTimeout(timer); reject(e); return; }
+    const why = () => {
+      const e = (req && req.error) || t.error;
+      return e ? new Error((e.name || '') + (e.message ? '：' + e.message : '')) : new Error('暫存失敗（原因不明）');
+    };
     t.oncomplete = () => { clearTimeout(timer); resolve(req && req.result); };
-    t.onerror = () => { clearTimeout(timer); reject(t.error || new Error('暫存失敗')); };
-    t.onabort = () => { clearTimeout(timer); reject(t.error || new Error('儲存被中止（手機空間不足？）')); };
+    t.onerror = () => { clearTimeout(timer); reject(why()); };
+    t.onabort = () => { clearTimeout(timer); reject(why()); };
   });
 }
-const putRec = (rec) => tx('readwrite', (s) => s.put(rec));
-const delRec = (id) => tx('readwrite', (s) => s.delete(id));
-const allRecs = () => tx('readonly', (s) => s.getAll());
+const memRecs = new Map();     // 存不進暫存區、只放在記憶體裡直接上傳的記錄
+const putRec = (rec) => rec.memoryOnly ? Promise.resolve() : tx('readwrite', (s) => s.put(rec));
+const delRec = (id) => memRecs.delete(id) ? Promise.resolve() : tx('readwrite', (s) => s.delete(id));
+/** 檔案內容：Blob 或 ArrayBuffer（iPhone 有時不能把 Blob 放進暫存區） */
+const blobOf = (f) => f.blob || new Blob([f.data], { type: f.type });
+const allRecs = async () => {
+  let stored = [];
+  try { stored = await tx('readonly', (s) => s.getAll()); } catch (e) { if (!memRecs.size) throw e; }
+  return stored.concat([...memRecs.values()]);
+};
 
 // ───────── 畫面：選照片 ─────────
 let picked = [];   // { file, url }
@@ -127,9 +140,6 @@ async function save() {
   finally { saving = false; btn.disabled = false; btn.textContent = '存'; }
 }
 
-/** 有些 iPhone 不能把相簿檔案直接放進暫存區，改成複製一份再存 */
-async function copyBlob(b) { return new Blob([await b.arrayBuffer()], { type: b.type }); }
-
 async function saveInner() {
   if (recorder && recorder.state === 'recording') { recorder.stop(); await new Promise((r) => setTimeout(r, 300)); }
   const text = $('text').value.trim();
@@ -145,17 +155,36 @@ async function saveInner() {
     created_at: new Date().toISOString(),
     text, files, tries: 0, state: 'pending', error: ''
   };
+  let err1 = null, err2 = null;
   try {
     await putRec(rec);
   } catch (e) {
-    for (const f of rec.files) f.blob = await copyBlob(f.blob);
-    await putRec(rec);
+    err1 = e;
+    // 備用 1：改存成原始資料（ArrayBuffer）
+    try {
+      for (const f of rec.files) { f.data = await f.blob.arrayBuffer(); delete f.blob; }
+      await putRec(rec);
+    } catch (e2) {
+      err2 = e2;
+      for (const f of rec.files) if (!f.blob) f.blob = new Blob([f.data], { type: f.type });
+    }
+  }
+  if (err2) {
+    // 備用 2：暫存區不能用 → 有網路就直接上傳（不能關掉這頁）
+    if (!navigator.onLine) throw new Error('手機暫存區不能用，又沒有網路（' + err2.message + '）');
+    rec.memoryOnly = true;
+    rec.files.forEach((f) => { delete f.data; });
+    memRecs.set(rec.client_id, rec);
+    console.warn('暫存失敗，改直接上傳', err1, err2);
+    localStorage.setItem('lastStoreError', String(err2.message));
   }
   picked.forEach((p) => URL.revokeObjectURL(p.url));
   picked = []; renderThumbs();
   $('text').value = '';
   resetRec();
-  showStatus(navigator.onLine ? '已暫存 ✓ 上傳中…' : '已暫存 ✓ 目前沒有網路，有網路時打開這頁會自動上傳');
+  showStatus(rec.memoryOnly
+    ? '⚠️ 手機暫存區不能用（' + err2.message + '），改成直接上傳，請先不要關掉這頁…'
+    : (navigator.onLine ? '已暫存 ✓ 上傳中…' : '已暫存 ✓ 目前沒有網路，有網路時打開這頁會自動上傳'));
   await render();
   syncAll();
 }
@@ -214,7 +243,7 @@ async function uploadFile(rec, f, idx, total) {
     }
     while (f.next < f.size) {
       showStatus(label());
-      const part = f.blob.slice(f.next, Math.min(f.next + CHUNK, f.size));
+      const part = blobOf(f).slice(f.next, Math.min(f.next + CHUNK, f.size));
       const data = await blobToB64(part);
       const r = await api({ action: 'upload_chunk', session: f.session, start: f.next, size: f.size, data });
       if (r.expired) { f.session = null; f.next = 0; await putRec(rec); break; }

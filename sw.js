@@ -1,5 +1,5 @@
 /* 離線也能打開：有網路用最新版，斷網用快取 */
-const CACHE = 'photo-voice-v2';
+const CACHE = 'photo-voice-v3';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

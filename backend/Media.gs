@@ -181,13 +181,13 @@ function headerOf_(res, name) {
 /** inbox 沒有 client_id / media / media_count 欄就補在最右邊 */
 function ensureInboxCols_() {
   const sh = ss_().getSheetByName('inbox');
-  const head = headers_(sh);
+  const head = mediaHeaders_(sh);
   const missing = INBOX_EXTRA_COLS.filter(function (c) { return head.indexOf(c) < 0; });
   if (!missing.length) return;
   sh.getRange(1, head.length + 1, 1, missing.length).setValues([missing]).setFontWeight('bold');
 }
 
-function headers_(sh) {
+function mediaHeaders_(sh) {
   const n = sh.getLastColumn();
   if (!n) return [];
   return sh.getRange(1, 1, 1, n).getValues()[0].map(function (v) { return String(v).trim(); });
@@ -195,7 +195,7 @@ function headers_(sh) {
 
 function findInboxByClientId_(clientId) {
   const sh = ss_().getSheetByName('inbox');
-  const head = headers_(sh);
+  const head = mediaHeaders_(sh);
   const c = head.indexOf('client_id');
   const last = sh.getLastRow();
   if (c < 0 || last < 2) return null;
@@ -213,7 +213,7 @@ function findInboxByClientId_(clientId) {
 function findNewRow_(sh, beforeRows, id) {
   const last = sh.getLastRow();
   if (last <= beforeRows) return 0;
-  const idCol = headers_(sh).indexOf('id') + 1;
+  const idCol = mediaHeaders_(sh).indexOf('id') + 1;
   if (id && idCol > 0) {
     const ids = sh.getRange(beforeRows + 1, idCol, last - beforeRows, 1).getValues();
     for (let i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]) === String(id)) return beforeRows + 1 + i;
@@ -222,7 +222,7 @@ function findNewRow_(sh, beforeRows, id) {
 }
 
 function setByHeader_(sh, row, obj) {
-  const head = headers_(sh);
+  const head = mediaHeaders_(sh);
   Object.keys(obj).forEach(function (k) {
     const c = head.indexOf(k);
     if (c >= 0) sh.getRange(row, c + 1).setValue(obj[k]);
@@ -230,7 +230,7 @@ function setByHeader_(sh, row, obj) {
 }
 
 function cellByHeader_(sh, row, name) {
-  const c = headers_(sh).indexOf(name);
+  const c = mediaHeaders_(sh).indexOf(name);
   return c >= 0 ? sh.getRange(row, c + 1).getValue() : '';
 }
 

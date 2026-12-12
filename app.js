@@ -1,0 +1,329 @@
+/* 拍照記錄 — 先存手機（IndexedDB），有網路再分段上傳到 Apps Script → Drive / Sheet */
+'use strict';
+
+const CHUNK = 4 * 1024 * 1024;          // 每段 4 MB（Drive 要求 256 KB 的倍數）
+const MAX_TRIES = 5;                     // 伺服器回錯誤超過這個次數 → 標成「需處理」
+const BIG_FILE = 500 * 1024 * 1024;      // 超過就提醒
+const $ = (id) => document.getElementById(id);
+
+// ───────── 設定（只存在這支手機） ─────────
+const cfg = {
+  get url() { return localStorage.getItem('gasUrl') || ''; },
+  get token() { return localStorage.getItem('token') || ''; },
+  get ok() { return !!(this.url && this.token); }
+};
+
+// ───────── IndexedDB ─────────
+let dbp;
+function db() {
+  if (!dbp) dbp = new Promise((resolve, reject) => {
+    const r = indexedDB.open('photo-voice', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('records', { keyPath: 'client_id' });
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  return dbp;
+}
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const t = d.transaction('records', mode);
+    const req = fn(t.objectStore('records'));
+    t.oncomplete = () => resolve(req && req.result);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('儲存被中止（手機空間不足？）'));
+  });
+}
+const putRec = (rec) => tx('readwrite', (s) => s.put(rec));
+const delRec = (id) => tx('readwrite', (s) => s.delete(id));
+const allRecs = () => tx('readonly', (s) => s.getAll());
+
+// ───────── 畫面：選照片 ─────────
+let picked = [];   // { file, url }
+
+function addFiles(list) {
+  for (const f of list) {
+    if (f.size > BIG_FILE && !confirm(`「${f.name}」有 ${(f.size / 1048576).toFixed(0)} MB，上傳會很久。仍要加入嗎？`)) continue;
+    picked.push({ file: f, url: URL.createObjectURL(f) });
+  }
+  renderThumbs();
+}
+function renderThumbs() {
+  const box = $('thumbs');
+  box.innerHTML = '';
+  picked.forEach((p, i) => {
+    const d = document.createElement('div');
+    d.className = 'thumb';
+    const isVideo = p.file.type.startsWith('video/');
+    const m = document.createElement(isVideo ? 'video' : 'img');
+    m.src = isVideo ? p.url + '#t=0.1' : p.url;
+    if (isVideo) { m.muted = true; m.playsInline = true; m.preload = 'metadata'; }
+    d.appendChild(m);
+    if (isVideo) d.insertAdjacentHTML('beforeend', '<span class="tag">影片</span>');
+    const x = document.createElement('button');
+    x.className = 'x'; x.textContent = '×';
+    x.onclick = () => { URL.revokeObjectURL(p.url); picked.splice(i, 1); renderThumbs(); };
+    d.appendChild(x);
+    box.appendChild(d);
+  });
+}
+
+// ───────── 畫面：錄原音 ─────────
+let recorder = null, recChunks = [], recBlob = null, recStream = null, recTimer = null;
+
+async function toggleRec() {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    setRecState('沒有麥克風權限，無法錄原音');
+    return;
+  }
+  const type = ['audio/mp4', 'audio/webm'].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  recorder = new MediaRecorder(recStream, type ? { mimeType: type } : undefined);
+  recChunks = [];
+  recorder.ondataavailable = (e) => e.data.size && recChunks.push(e.data);
+  recorder.onstop = () => {
+    recBlob = new Blob(recChunks, { type: recorder.mimeType || type || 'audio/mp4' });
+    recStream.getTracks().forEach((t) => t.stop());
+    clearInterval(recTimer);
+    $('btnRec').classList.remove('recording');
+    $('btnRec').textContent = '🎙️ 重新錄';
+    setRecState(`已錄好原音（${(recBlob.size / 1024).toFixed(0)} KB），按「存」時一起存`);
+  };
+  recorder.start(1000);
+  const t0 = Date.now();
+  $('btnRec').classList.add('recording');
+  $('btnRec').textContent = '⏹ 停止錄音';
+  recTimer = setInterval(() => setRecState(`錄音中 ${Math.round((Date.now() - t0) / 1000)} 秒… 可以一邊聽寫`), 500);
+  setRecState('錄音中… 可以一邊聽寫');
+}
+function setRecState(s) { $('recState').textContent = s; }
+function resetRec() {
+  recBlob = null;
+  $('btnRec').textContent = '🎙️ 同時錄原音';
+  setRecState('不錄也可以；錄了會存到 Drive 當備份');
+}
+
+// ───────── 按「存」：先存手機 ─────────
+async function save() {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); await new Promise((r) => setTimeout(r, 300)); }
+  const text = $('text').value.trim();
+  if (!text && !picked.length && !recBlob) { showStatus('沒有內容可以存'); return; }
+
+  const files = picked.map((p) => ({ name: p.file.name || 'photo.jpg', type: p.file.type || 'application/octet-stream', size: p.file.size, blob: p.file }));
+  if (recBlob) {
+    const ext = recBlob.type.includes('webm') ? 'webm' : 'm4a';
+    files.push({ name: 'voice.' + ext, type: recBlob.type, size: recBlob.size, blob: recBlob, voice: true });
+  }
+  const rec = {
+    client_id: (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2)),
+    created_at: new Date().toISOString(),
+    text, files, tries: 0, state: 'pending', error: ''
+  };
+  try {
+    await putRec(rec);
+  } catch (e) {
+    showStatus('⚠️ 存不進手機：' + e.message + '。請先別關掉，截圖或另存。');
+    return;
+  }
+  picked.forEach((p) => URL.revokeObjectURL(p.url));
+  picked = []; renderThumbs();
+  $('text').value = '';
+  resetRec();
+  showStatus(navigator.onLine ? '已暫存 ✓ 上傳中…' : '已暫存 ✓ 目前沒有網路，有網路時打開這頁會自動上傳');
+  await render();
+  syncAll();
+}
+
+// ───────── 上傳 ─────────
+let syncing = false, syncAgain = false;
+
+async function api(body, timeoutMs = 90000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    // 不設 Content-Type（預設 text/plain），Apps Script 才不會要求預檢
+    const res = await fetch(cfg.url, {
+      method: 'POST', redirect: 'follow', signal: ctl.signal,
+      body: JSON.stringify(Object.assign({ token: cfg.token, source: 'web' }, body))
+    });
+    const txt = await res.text();
+    try { return JSON.parse(txt); }
+    catch (_) { return { ok: false, retry: true, message: '伺服器回應不是 JSON（網址或部署設定有誤？）' }; }
+  } catch (e) {
+    const err = new Error(e.name === 'AbortError' ? '連線逾時' : '連不上網路');
+    err.network = true;
+    throw err;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function blobToB64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+class ServerError extends Error {
+  constructor(res) { super(res.message || '伺服器錯誤'); this.retry = !!res.retry; }
+}
+
+async function uploadFile(rec, f, idx, total) {
+  const label = () => `上傳第 ${idx + 1}/${total} 個檔案 ${Math.floor(100 * (f.next || 0) / f.size)}%`;
+  for (let round = 0; round < 2; round++) {
+    if (!f.session) {
+      const r = await api({ action: 'upload_start', name: f.name, type: f.type, size: f.size, client_id: rec.client_id });
+      if (!r.ok) throw new ServerError(r);
+      f.session = r.session; f.next = 0;
+      await putRec(rec);
+    } else {
+      const r = await api({ action: 'upload_status', session: f.session, size: f.size });
+      if (r.expired) { f.session = null; f.next = 0; await putRec(rec); continue; }
+      if (!r.ok) throw new ServerError(r);
+      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; await putRec(rec); return; }
+      f.next = r.next;
+    }
+    while (f.next < f.size) {
+      showStatus(label());
+      const part = f.blob.slice(f.next, Math.min(f.next + CHUNK, f.size));
+      const data = await blobToB64(part);
+      const r = await api({ action: 'upload_chunk', session: f.session, start: f.next, size: f.size, data });
+      if (r.expired) { f.session = null; f.next = 0; await putRec(rec); break; }
+      if (!r.ok) throw new ServerError(r);
+      if (r.done) { f.fileId = r.file.id; f.url = r.file.url; await putRec(rec); return; }
+      f.next = r.next;
+      await putRec(rec);
+    }
+  }
+  if (!f.fileId) throw new ServerError({ message: '上傳通道一直過期', retry: true });
+}
+
+async function syncOne(rec) {
+  for (let i = 0; i < rec.files.length; i++) {
+    if (!rec.files[i].fileId) await uploadFile(rec, rec.files[i], i, rec.files.length);
+  }
+  showStatus('寫入記錄中…');
+  const r = await api({
+    action: 'web_add', client_id: rec.client_id, text: rec.text,
+    media: rec.files.map((f) => ({ id: f.fileId, url: f.url, name: f.name, type: f.type }))
+  });
+  if (!r.ok) throw new ServerError(r);
+  addRecent({ at: rec.created_at, text: r.text || rec.text, tags: r.tags || '', n: rec.files.length, msg: r.message || '已記錄 ✓' });
+  await delRec(rec.client_id);
+}
+
+async function syncAll(force) {
+  if (!cfg.ok) return;
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  let lock = null;
+  try {
+    const recs = (await allRecs()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const todo = recs.filter((r) => force || r.state !== 'error');
+    if (!todo.length) return;
+    try { lock = await navigator.wakeLock?.request('screen'); } catch (_) {}
+    for (const rec of todo) {
+      try {
+        if (force) rec.state = 'pending';
+        await syncOne(rec);
+      } catch (e) {
+        if (e.network) { showStatus('⚠️ ' + e.message + '，資料還在手機裡，有網路時會再傳'); break; }
+        rec.tries = (rec.tries || 0) + 1;
+        rec.error = e.message;
+        if (!e.retry || rec.tries >= MAX_TRIES) rec.state = 'error';
+        await putRec(rec);
+      }
+      await render();
+    }
+    const left = (await allRecs()).length;
+    if (!left) showStatus('全部上傳完成 ✓');
+    else if (navigator.onLine) showStatus(`還有 ${left} 筆沒傳完，見下方`);
+  } finally {
+    syncing = false;
+    try { await lock?.release(); } catch (_) {}
+    await render();
+    if (syncAgain) { syncAgain = false; setTimeout(() => syncAll(), 0); }
+  }
+}
+
+// ───────── 畫面：待上傳、最近記錄 ─────────
+function addRecent(item) {
+  const list = JSON.parse(localStorage.getItem('recent') || '[]');
+  list.unshift(item);
+  localStorage.setItem('recent', JSON.stringify(list.slice(0, 10)));
+}
+const fmtTime = (iso) => new Date(iso).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function render() {
+  const recs = (await allRecs()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  $('queueTitle').hidden = !recs.length;
+  $('queueBtns').hidden = !recs.length;
+  $('queueTitle').textContent = `待上傳 ${recs.length} 筆`;
+  $('queue').innerHTML = recs.map((r) => {
+    const mb = r.files.reduce((s, f) => s + f.size, 0) / 1048576;
+    const state = r.state === 'error'
+      ? `<div class="err">需處理：${esc(r.error)}</div><div class="row" style="margin:8px 0 0"><button class="small" data-retry="${r.client_id}">重試</button><button class="small" data-del="${r.client_id}">刪除</button></div>`
+      : (r.error ? `<div class="err">上次失敗：${esc(r.error)}（會自動重試）</div>` : '');
+    return `<li>${esc(r.text || '（無文字）').slice(0, 80)}<div class="meta">${fmtTime(r.created_at)} · ${r.files.length} 個檔案 · ${mb.toFixed(1)} MB</div>${state}</li>`;
+  }).join('');
+
+  const recent = JSON.parse(localStorage.getItem('recent') || '[]');
+  $('recentTitle').hidden = !recent.length;
+  $('recent').innerHTML = recent.map((r) =>
+    `<li><span class="okc">✓</span> ${esc(r.text).slice(0, 120)}<div class="meta">${fmtTime(r.at)}${r.tags ? ' · ' + esc(r.tags) : ''}${r.n ? ' · ' + r.n + ' 個檔案' : ''}</div></li>`
+  ).join('');
+}
+
+function showStatus(s) { const el = $('status'); el.textContent = s; el.classList.add('show'); }
+
+// ───────── 設定 ─────────
+function toggleSettings(show) {
+  $('settings').classList.toggle('show', show);
+  $('setUrl').value = cfg.url;
+  $('setToken').value = cfg.token;
+}
+function saveSettings() {
+  const url = $('setUrl').value.trim(), token = $('setToken').value.trim();
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(url)) { alert('網址格式不對，應該是 https://script.google.com/macros/s/…/exec'); return; }
+  if (!token) { alert('請填 AUTH_TOKEN'); return; }
+  localStorage.setItem('gasUrl', url);
+  localStorage.setItem('token', token);
+  toggleSettings(false);
+  showStatus('設定已儲存 ✓');
+  syncAll();
+}
+
+// ───────── 啟動 ─────────
+$('btnCamera').onclick = () => $('fileCamera').click();
+$('btnPick').onclick = () => $('filePick').click();
+$('fileCamera').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+$('filePick').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+$('btnRec').onclick = toggleRec;
+$('btnSave').onclick = save;
+$('btnSync').onclick = () => syncAll(true);
+$('btnSettings').onclick = () => toggleSettings(!$('settings').classList.contains('show'));
+$('btnSaveSettings').onclick = saveSettings;
+$('queue').onclick = async (e) => {
+  const retry = e.target.dataset.retry, del = e.target.dataset.del;
+  if (retry) {
+    const recs = await allRecs();
+    const r = recs.find((x) => x.client_id === retry);
+    if (r) { r.state = 'pending'; r.tries = 0; await putRec(r); syncAll(); }
+  }
+  if (del && confirm('確定刪除這筆？手機上的暫存會清掉，已傳到 Drive 的檔案不會刪。')) { await delRec(del); render(); }
+};
+
+window.addEventListener('online', () => syncAll());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncAll(); });
+setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLine) syncAll(); }, 60000);
+
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!cfg.ok) toggleSettings(true);
+render().then(() => syncAll());

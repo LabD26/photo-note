@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="拍照記錄">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>拍照記錄</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --accent:#0a84ff; --bg:#fff; --card:#f5f5f7; --warn:#c93400; --ok:#248a3d; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#f5f5f7; --muted:#a1a1a6; --line:#3a3a3c; --bg:#000; --card:#1c1c1e; --warn:#ff9f0a; --ok:#30d158; }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin:0; font: 17px/1.45 -apple-system, "PingFang TC", sans-serif; color:var(--fg); background:var(--bg);
+         padding: calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 24px); }
+  h1 { font-size:22px; margin:4px 0 12px; display:flex; justify-content:space-between; align-items:center; }
+  h1 button { font-size:15px; }
+  button { font:inherit; border:0; border-radius:12px; padding:12px 14px; background:var(--card); color:var(--fg); }
+  button.primary { background:var(--accent); color:#fff; font-weight:600; width:100%; padding:16px; font-size:19px; }
+  button:disabled { opacity:.45; }
+  .row { display:flex; gap:10px; margin-bottom:12px; }
+  .row > * { flex:1; }
+  .big { padding:18px 10px; font-size:18px; font-weight:600; }
+  input[type=file] { display:none; }
+  #thumbs { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:12px; }
+  .thumb { position:relative; aspect-ratio:1; border-radius:8px; overflow:hidden; background:var(--card); }
+  .thumb img, .thumb video { width:100%; height:100%; object-fit:cover; }
+  .thumb .x { position:absolute; top:2px; right:2px; padding:2px 8px; border-radius:10px; background:rgba(0,0,0,.6); color:#fff; font-size:14px; }
+  .thumb .tag { position:absolute; left:4px; bottom:4px; font-size:11px; color:#fff; background:rgba(0,0,0,.55); padding:1px 5px; border-radius:6px; }
+  textarea { width:100%; min-height:120px; font:inherit; padding:12px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--fg); resize:vertical; }
+  .hint { color:var(--muted); font-size:14px; margin:4px 2px 12px; }
+  #rec { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
+  #rec button { flex:none; }
+  #recState { color:var(--muted); font-size:15px; }
+  .recording { background:var(--warn) !important; color:#fff !important; }
+  #status { margin:14px 0 6px; padding:10px 12px; border-radius:12px; background:var(--card); font-size:15px; display:none; }
+  #status.show { display:block; }
+  #queue, #recent { list-style:none; padding:0; margin:0 0 12px; }
+  #queue li, #recent li { padding:10px 12px; border-radius:12px; background:var(--card); margin-bottom:8px; font-size:15px; }
+  .meta { color:var(--muted); font-size:13px; }
+  .err { color:var(--warn); font-size:13px; }
+  .okc { color:var(--ok); }
+  h2 { font-size:15px; color:var(--muted); font-weight:600; margin:18px 2px 8px; }
+  #settings { display:none; }
+  #settings.show { display:block; }
+  #settings input { width:100%; font:inherit; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--fg); margin-bottom:10px; }
+  .small { font-size:14px; padding:6px 10px; }
+</style>
+</head>
+<body>
+  <h1>拍照記錄 <button id="btnSettings" class="small">設定</button></h1>
+
+  <section id="settings">
+    <div class="hint">第一次使用請填這兩項（只存在這支手機上）。請從主畫面圖示開啟後再填。</div>
+    <input id="setUrl" type="url" placeholder="Apps Script 網址（https://script.google.com/macros/s/…/exec）" autocomplete="off">
+    <input id="setToken" type="password" placeholder="AUTH_TOKEN" autocomplete="off">
+    <div class="row"><button id="btnSaveSettings" class="primary">儲存設定</button></div>
+  </section>
+
+  <section id="main">
+    <div class="row">
+      <button id="btnCamera" class="big">📷 拍照</button>
+      <button id="btnPick" class="big">🖼️ 選照片／影片</button>
+    </div>
+    <input id="fileCamera" type="file" accept="image/*" capture="environment">
+    <input id="filePick" type="file" accept="image/*,video/*" multiple>
+    <div id="thumbs"></div>
+
+    <textarea id="text" placeholder="說明文字：點這裡，再按鍵盤上的麥克風聽寫。可以先改錯字再存。"></textarea>
+    <div class="hint">開頭一樣可以說「心情日記」「記帳」「加入行事曆」等標籤。</div>
+
+    <div id="rec">
+      <button id="btnRec">🎙️ 同時錄原音</button>
+      <span id="recState">不錄也可以；錄了會存到 Drive 當備份</span>
+    </div>
+
+    <button id="btnSave" class="primary">存</button>
+    <div id="status"></div>
+
+    <h2 id="queueTitle" hidden>待上傳</h2>
+    <ul id="queue"></ul>
+    <div class="row" id="queueBtns" hidden><button id="btnSync">立即上傳</button></div>
+
+    <h2 id="recentTitle" hidden>最近已記錄</h2>
+    <ul id="recent"></ul>
+  </section>
+
+<script src="app.js"></script>
+</body>
+</html>

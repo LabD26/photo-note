@@ -16,22 +16,31 @@ const cfg = {
 // ───────── IndexedDB ─────────
 let dbp;
 function db() {
-  if (!dbp) dbp = new Promise((resolve, reject) => {
-    const r = indexedDB.open('photo-voice', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('records', { keyPath: 'client_id' });
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  });
+  if (!dbp) {
+    dbp = new Promise((resolve, reject) => {
+      if (!window.indexedDB) { reject(new Error('這個瀏覽器不能暫存資料')); return; }
+      // Safari 有時第一次開資料庫會卡住，先呼叫 databases() 叫醒它
+      try { indexedDB.databases && indexedDB.databases().catch(() => {}); } catch (_) {}
+      const timer = setTimeout(() => reject(new Error('手機暫存區沒有回應')), 8000);
+      const r = indexedDB.open('photo-voice', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('records', { keyPath: 'client_id' });
+      r.onsuccess = () => { clearTimeout(timer); resolve(r.result); };
+      r.onerror = () => { clearTimeout(timer); reject(r.error || new Error('打不開手機暫存區')); };
+      r.onblocked = () => { clearTimeout(timer); reject(new Error('暫存區被另一個分頁占用，請關掉其他「拍照記錄」分頁')); };
+    });
+    dbp.catch(() => { dbp = null; });          // 失敗了下次再重開
+  }
   return dbp;
 }
 async function tx(mode, fn) {
   const d = await db();
   return new Promise((resolve, reject) => {
     const t = d.transaction('records', mode);
+    const timer = setTimeout(() => { try { t.abort(); } catch (_) {} reject(new Error('手機暫存區太久沒回應')); }, 30000);
     const req = fn(t.objectStore('records'));
-    t.oncomplete = () => resolve(req && req.result);
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error || new Error('儲存被中止（手機空間不足？）'));
+    t.oncomplete = () => { clearTimeout(timer); resolve(req && req.result); };
+    t.onerror = () => { clearTimeout(timer); reject(t.error || new Error('暫存失敗')); };
+    t.onabort = () => { clearTimeout(timer); reject(t.error || new Error('儲存被中止（手機空間不足？）')); };
   });
 }
 const putRec = (rec) => tx('readwrite', (s) => s.put(rec));
@@ -106,7 +115,22 @@ function resetRec() {
 }
 
 // ───────── 按「存」：先存手機 ─────────
+let saving = false;
 async function save() {
+  if (saving) return;
+  saving = true;
+  const btn = $('btnSave');
+  btn.disabled = true; btn.textContent = '儲存中…';
+  showStatus('儲存中…');
+  try { await saveInner(); }
+  catch (e) { showStatus('⚠️ 沒存成功：' + (e && e.message || e) + '（內容還在畫面上，請再按一次「存」）'); }
+  finally { saving = false; btn.disabled = false; btn.textContent = '存'; }
+}
+
+/** 有些 iPhone 不能把相簿檔案直接放進暫存區，改成複製一份再存 */
+async function copyBlob(b) { return new Blob([await b.arrayBuffer()], { type: b.type }); }
+
+async function saveInner() {
   if (recorder && recorder.state === 'recording') { recorder.stop(); await new Promise((r) => setTimeout(r, 300)); }
   const text = $('text').value.trim();
   if (!text && !picked.length && !recBlob) { showStatus('沒有內容可以存'); return; }
@@ -124,8 +148,8 @@ async function save() {
   try {
     await putRec(rec);
   } catch (e) {
-    showStatus('⚠️ 存不進手機：' + e.message + '。請先別關掉，截圖或另存。');
-    return;
+    for (const f of rec.files) f.blob = await copyBlob(f.blob);
+    await putRec(rec);
   }
   picked.forEach((p) => URL.revokeObjectURL(p.url));
   picked = []; renderThumbs();
@@ -218,14 +242,15 @@ async function syncOne(rec) {
 }
 
 async function syncAll(force) {
-  if (!cfg.ok) return;
+  if (!cfg.ok) { if (force) showStatus('請先按右上角「設定」填網址和 token'); return; }
   if (syncing) { syncAgain = true; return; }
   syncing = true;
   let lock = null;
   try {
+    if (force) showStatus('檢查待上傳資料…');
     const recs = (await allRecs()).sort((a, b) => a.created_at.localeCompare(b.created_at));
     const todo = recs.filter((r) => force || r.state !== 'error');
-    if (!todo.length) return;
+    if (!todo.length) { if (force) showStatus('沒有待上傳的資料'); return; }
     try { lock = await navigator.wakeLock?.request('screen'); } catch (_) {}
     for (const rec of todo) {
       try {
@@ -243,10 +268,12 @@ async function syncAll(force) {
     const left = (await allRecs()).length;
     if (!left) showStatus('全部上傳完成 ✓');
     else if (navigator.onLine) showStatus(`還有 ${left} 筆沒傳完，見下方`);
+  } catch (e) {
+    showStatus('⚠️ 上傳出錯：' + (e && e.message || e));
   } finally {
     syncing = false;
     try { await lock?.release(); } catch (_) {}
-    await render();
+    try { await render(); } catch (_) {}
     if (syncAgain) { syncAgain = false; setTimeout(() => syncAll(), 0); }
   }
 }
@@ -300,6 +327,8 @@ function saveSettings() {
 }
 
 // ───────── 啟動 ─────────
+window.addEventListener('error', (e) => showStatus('⚠️ 程式錯誤：' + e.message));
+window.addEventListener('unhandledrejection', (e) => showStatus('⚠️ 程式錯誤：' + (e.reason && e.reason.message || e.reason)));
 $('btnCamera').onclick = () => $('fileCamera').click();
 $('btnPick').onclick = () => $('filePick').click();
 $('fileCamera').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
@@ -326,4 +355,4 @@ setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLi
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 if (!cfg.ok) toggleSettings(true);
-render().then(() => syncAll());
+render().catch((e) => showStatus('⚠️ ' + e.message)).then(() => syncAll());

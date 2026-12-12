@@ -1,5 +1,5 @@
-/* 離線也能打開：先用快取的頁面，背景再更新 */
-const CACHE = 'photo-voice-v1';
+/* 離線也能打開：有網路用最新版，斷網用快取 */
+const CACHE = 'photo-voice-v2';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -12,9 +12,10 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;   // 上傳不經過快取
-  e.respondWith(caches.open(CACHE).then(async (c) => {
-    const hit = await c.match(req, { ignoreSearch: true });
-    const net = fetch(req).then((res) => { if (res.ok) c.put(req, res.clone()); return res; }).catch(() => hit);
-    return hit || net;
-  }));
+  // 有網路就拿最新版，沒網路才用快取（這樣更新後重開就是新版）
+  e.respondWith(caches.open(CACHE).then((c) =>
+    fetch(req, { cache: 'no-cache' })
+      .then((res) => { if (res.ok) c.put(req, res.clone()); return res; })
+      .catch(() => c.match(req, { ignoreSearch: true }))
+  ));
 });
